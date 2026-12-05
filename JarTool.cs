@@ -1,0 +1,1166 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Reflection;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+
+[assembly: AssemblyTitle("JarTool")]
+[assembly: AssemblyDescription("Декомпилятор Java .jar и .NET .exe")]
+[assembly: AssemblyProduct("JarTool")]
+[assembly: AssemblyCompany("HORIZONSMALL")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
+
+namespace JarTool
+{
+    public class MainForm : Form
+    {
+        private TextBox txtJar, txtFilter;
+        private Button btnPick, btnDecompile, btnScan, btnOpenOut, btnCopy, btnSave;
+        private RichTextBox log, codeBox;
+        private ListBox fileList;
+        private Label lblInfo, lblFile;
+        private string jarPath = "";
+        private string currentFile = "";
+        private bool dirty = false;
+        private List<string> javaFiles = new List<string>();
+
+        private static readonly string JavaExe = @"E:\Ilya-Agent\java\jdk-21\bin\java.exe";
+        private static string cfrPath = "";
+
+        // ---- достаём декомпилятор, вшитый внутрь exe ----
+        public static string EnsureCfr()
+        {
+            if (cfrPath != "" && File.Exists(cfrPath)) return cfrPath;
+
+            // 1) cfr.jar рядом с самой программой — как и просили
+            try
+            {
+                string near = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "cfr.jar");
+                if (File.Exists(near)) { cfrPath = near; return near; }
+            }
+            catch { }
+
+            string dir = Path.Combine(Path.GetTempPath(), "JarTool_embedded");
+            string target = Path.Combine(dir, "cfr.jar");
+
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                string name = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("cfr.jar"));
+                if (name != null)
+                {
+                    Directory.CreateDirectory(dir);
+                    using (var s = asm.GetManifestResourceStream(name))
+                    using (var f = File.Create(target))
+                        s.CopyTo(f);
+                    cfrPath = target;
+                    return target;
+                }
+            }
+            catch { }
+
+            string external = @"E:\Ilya-Agent\tools\cfr.jar";
+            if (File.Exists(external)) { cfrPath = external; return external; }
+            return "";
+        }
+
+        public static string FindJava()
+        {
+            if (File.Exists(JavaExe)) return JavaExe;
+            string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var dir in pathVar.Split(';'))
+            {
+                if (dir.Trim() == "") continue;
+                string candidate = Path.Combine(dir.Trim(), "java.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            return "";
+        }
+
+        public MainForm(string startJar = "")
+        {
+            Text = "JarTool — декомпилятор, просмотр кода и проверка .jar";
+            Width = 1250;
+            Height = 800;
+            StartPosition = FormStartPosition.CenterScreen;
+            AllowDrop = true;
+            DragEnter += (s, e) =>
+            {
+                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files != null && files.Length == 1 &&
+                    (files[0].ToLowerInvariant().EndsWith(".jar") ||
+                     files[0].ToLowerInvariant().EndsWith(".exe") ||
+                     files[0].ToLowerInvariant().EndsWith(".dll")))
+                    e.Effect = DragDropEffects.Copy;
+            };
+            DragDrop += (s, e) =>
+            {
+                var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files == null || files.Length != 1) return;
+                jarPath = files[0];
+                txtJar.Text = jarPath;
+                DescribeJar();
+                Decompile();
+            };
+            BackColor = Color.FromArgb(24, 22, 30);
+            ForeColor = Color.Gainsboro;
+            Font = new Font("Segoe UI", 10f);
+
+            var pnl = new Panel { Dock = DockStyle.Top, Height = 132, Padding = new Padding(10) };
+            pnl.BackColor = Color.FromArgb(34, 30, 44);
+
+            pnl.Controls.Add(new Label
+            {
+                Text = "Файл (.jar / .exe / .dll):",
+                ForeColor = Color.Gainsboro,
+                Location = new Point(12, 10),
+                AutoSize = true
+            });
+
+            txtJar = new TextBox
+            {
+                Location = new Point(12, 34),
+                Width = 760,
+                ReadOnly = true,
+                BackColor = Color.FromArgb(45, 40, 58),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            pnl.Controls.Add(txtJar);
+
+            btnPick = MakeButton("Выбрать…", 782, 32, 110);
+            btnPick.Click += (s, e) => PickJar();
+            pnl.Controls.Add(btnPick);
+
+            lblInfo = new Label
+            {
+                Location = new Point(12, 62),
+                AutoSize = true,
+                ForeColor = Color.MediumPurple,
+                Text = "файл не выбран"
+            };
+            pnl.Controls.Add(lblInfo);
+
+            btnDecompile = MakeButton("Декомпилировать и показать код", 12, 92, 260);
+            btnDecompile.Click += (s, e) => Decompile();
+            pnl.Controls.Add(btnDecompile);
+
+            btnScan = MakeButton("Проверить на вирусы", 282, 92, 170);
+            btnScan.Click += (s, e) => ScanAndShow();
+            pnl.Controls.Add(btnScan);
+
+            btnOpenOut = MakeButton("Открыть папку", 462, 92, 130);
+            btnOpenOut.Click += (s, e) => OpenOutput();
+            pnl.Controls.Add(btnOpenOut);
+
+            btnCopy = MakeButton("Скопировать код", 602, 92, 150);
+            btnCopy.Click += (s, e) => CopyCode();
+            pnl.Controls.Add(btnCopy);
+
+            btnSave = MakeButton("Сохранить (Ctrl+S)", 762, 92, 170);
+            btnSave.Click += (s, e) => SaveCode();
+            pnl.Controls.Add(btnSave);
+
+            Controls.Add(pnl);
+
+            var splitMain = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Vertical,
+                SplitterWidth = 6,
+                BackColor = Color.FromArgb(60, 50, 80)
+            };
+            Controls.Add(splitMain);
+            splitMain.BringToFront();
+
+            var splitLeft = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Horizontal,
+                SplitterWidth = 6,
+                BackColor = Color.FromArgb(60, 50, 80)
+            };
+            splitMain.Panel1.Controls.Add(splitLeft);
+
+            log = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(16, 14, 20),
+                ForeColor = Color.Gainsboro,
+                Font = new Font("Consolas", 9.5f),
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                WordWrap = true
+            };
+            splitLeft.Panel1.Controls.Add(log);
+
+            var listPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(20, 18, 26) };
+            splitLeft.Panel2.Controls.Add(listPanel);
+
+            var filterPanel = new Panel { Dock = DockStyle.Top, Height = 34, BackColor = Color.FromArgb(28, 24, 38) };
+            listPanel.Controls.Add(filterPanel);
+
+            filterPanel.Controls.Add(new Label
+            {
+                Text = "поиск:",
+                ForeColor = Color.Gray,
+                Location = new Point(8, 8),
+                AutoSize = true
+            });
+
+            txtFilter = new TextBox
+            {
+                Location = new Point(60, 5),
+                Width = 260,
+                BackColor = Color.FromArgb(45, 40, 58),
+                ForeColor = Color.White,
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            txtFilter.TextChanged += (s, e) => FillList();
+            filterPanel.Controls.Add(txtFilter);
+
+            fileList = new ListBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(16, 14, 20),
+                ForeColor = Color.Gainsboro,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Consolas", 9.5f),
+                IntegralHeight = false
+            };
+            fileList.SelectedIndexChanged += (s, e) => ShowSelectedCode();
+            listPanel.Controls.Add(fileList);
+            fileList.BringToFront();
+
+            var codePanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(16, 14, 20) };
+            splitMain.Panel2.Controls.Add(codePanel);
+
+            lblFile = new Label
+            {
+                Dock = DockStyle.Top,
+                Height = 26,
+                Text = "  код появится здесь после декомпиляции",
+                ForeColor = Color.MediumPurple,
+                BackColor = Color.FromArgb(28, 24, 38),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            codePanel.Controls.Add(lblFile);
+
+            codeBox = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                BackColor = Color.FromArgb(16, 14, 20),
+                ForeColor = Color.Gainsboro,
+                Font = new Font("Consolas", 10f),
+                ReadOnly = false,
+                BorderStyle = BorderStyle.None,
+                WordWrap = false,
+                AcceptsTab = true,
+                HideSelection = false
+            };
+            codeBox.TextChanged += (s, e) =>
+            {
+                if (currentFile == "" || suppressDirty) return;
+                dirty = true;
+                if (!lblFile.Text.EndsWith(" *")) lblFile.Text += " *";
+            };
+            codeBox.KeyDown += (s, e) =>
+            {
+                if (e.Control && e.KeyCode == Keys.S)
+                {
+                    e.SuppressKeyPress = true;
+                    SaveCode();
+                }
+            };
+            codePanel.Controls.Add(codeBox);
+            codeBox.BringToFront();
+
+            Say("Декомпилятор вшит внутрь этой программы — отдельный cfr.jar не нужен.", Color.Gray);
+            Say("1) Выбери .jar   2) «Декомпилировать и показать код»   3) кликай классы слева.", Color.DimGray);
+        }
+
+        private Button MakeButton(string text, int x, int y, int w)
+        {
+            var b = new Button
+            {
+                Text = text,
+                Location = new Point(x, y),
+                Width = w,
+                Height = 30,
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(88, 60, 140),
+                ForeColor = Color.White
+            };
+            b.FlatAppearance.BorderColor = Color.MediumPurple;
+            return b;
+        }
+
+        private void Say(string text, Color? color = null)
+        {
+            log.SelectionStart = log.TextLength;
+            log.SelectionColor = color ?? Color.Gainsboro;
+            log.AppendText(text + Environment.NewLine);
+            log.SelectionStart = log.TextLength;
+            log.ScrollToCaret();
+        }
+
+        private string OutDir()
+        {
+            string baseName = Path.GetFileNameWithoutExtension(jarPath);
+            return Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),
+                                "декомпилированное", baseName);
+        }
+
+        private void PickJar()
+        {
+            using (var d = new OpenFileDialog())
+            {
+                d.Filter = "Java и .NET (*.jar;*.exe;*.dll)|*.jar;*.exe;*.dll|Java-архивы (*.jar)|*.jar|.NET-файлы (*.exe;*.dll)|*.exe;*.dll|Все файлы (*.*)|*.*";
+                d.Title = "Выбери файл для разбора";
+                if (d.ShowDialog() != DialogResult.OK) return;
+                jarPath = d.FileName;
+                txtJar.Text = jarPath;
+                DescribeJar();
+            }
+        }
+
+        private static int CountClassesInBytes(byte[] bytes, out int assets)
+        {
+            assets = 0;
+            try
+            {
+                using (var ms = new MemoryStream(bytes))
+                using (var z = new ZipArchive(ms, ZipArchiveMode.Read))
+                {
+                    int c = 0;
+                    foreach (var e in z.Entries)
+                    {
+                        string n = e.FullName.ToLowerInvariant();
+                        if (n.EndsWith(".class")) c++;
+                        else if (n.StartsWith("assets/")) assets++;
+                    }
+                    return c;
+                }
+            }
+            catch { return 0; }
+        }
+
+        private void DescribeJar()
+        {
+            string ext = Path.GetExtension(jarPath).ToLowerInvariant();
+            if (ext != ".jar" && ext != ".zip")
+            {
+                DescribeBinary();
+                return;
+            }
+
+            try
+            {
+                var fi = new FileInfo(jarPath);
+                int classes = 0, assets = 0, nested = 0;
+                string kind = "обычный jar";
+
+                using (var zip = ZipFile.OpenRead(jarPath))
+                {
+                    foreach (var e in zip.Entries)
+                    {
+                        string n = e.FullName.ToLowerInvariant();
+                        if (n.EndsWith("/")) continue;
+
+                        if (n.EndsWith(".jar"))
+                        {
+                            nested++;
+                            if (e.Length < 40 * 1024 * 1024)
+                            {
+                                byte[] buf;
+                                using (var s = e.Open())
+                                using (var ms = new MemoryStream()) { s.CopyTo(ms); buf = ms.ToArray(); }
+                                int a;
+                                classes += CountClassesInBytes(buf, out a);
+                                assets += a;
+                            }
+                            continue;
+                        }
+
+                        if (n.EndsWith(".class")) classes++;
+                        else if (n.StartsWith("assets/")) assets++;
+                        if (n == "fabric.mod.json") kind = "Fabric-мод";
+                        else if (n == "meta-inf/mods.toml" && kind == "обычный jar") kind = "Forge-мод";
+                        else if ((n == "plugin.yml" || n == "paper-plugin.yml") && kind == "обычный jar") kind = "Bukkit/Paper плагин";
+                    }
+                }
+
+                lblInfo.Text = string.Format("{0}  •  {1:0.0} МБ  •  классов: {2}  •  ассетов: {3}{4}",
+                    kind, fi.Length / 1048576.0, classes, assets,
+                    nested > 0 ? "  •  вложенных jar: " + nested : "");
+
+                Say("");
+                Say("Файл: " + jarPath, Color.MediumPurple);
+                Say("Тип: " + kind + " | классов: " + classes + " | ассетов: " + assets, Color.Gray);
+                if (nested > 0)
+                    Say("Это jar-обёртка: внутри ещё " + nested + " архив(ов), их тоже разберу.", Color.Orange);
+            }
+            catch (Exception ex)
+            {
+                Say("Не смог прочитать jar: " + ex.Message, Color.OrangeRed);
+            }
+        }
+
+        private List<string> ExtractNestedJars() { return ExtractNestedJarsFrom(jarPath); }
+
+        internal static List<string> ExtractNestedJarsFrom(string sourceJar)
+        {
+            var list = new List<string>();
+            string dir = Path.Combine(Path.GetTempPath(), "JarTool_nested",
+                                      Path.GetFileNameWithoutExtension(sourceJar));
+            try { Directory.CreateDirectory(dir); } catch { return list; }
+
+            using (var zip = ZipFile.OpenRead(sourceJar))
+            {
+                foreach (var e in zip.Entries)
+                {
+                    if (!e.FullName.ToLowerInvariant().EndsWith(".jar")) continue;
+                    if (e.Length == 0 || e.Length > 40 * 1024 * 1024) continue;
+                    string safe = e.FullName.Replace('/', '_');
+                    string target = Path.Combine(dir, safe);
+                    try
+                    {
+                        using (var s = e.Open())
+                        using (var f = File.Create(target)) s.CopyTo(f);
+                        list.Add(target);
+                    }
+                    catch { }
+                }
+            }
+            return list;
+        }
+
+        private static bool IsManaged(string path)
+        {
+            try { AssemblyName.GetAssemblyName(path); return true; }
+            catch { return false; }
+        }
+
+        private void DescribeBinary()
+        {
+            var fi = new FileInfo(jarPath);
+            bool managed = IsManaged(jarPath);
+            lblInfo.Text = string.Format("{0}  •  {1:0.0} МБ  •  {2}",
+                managed ? ".NET-сборка" : "нативный exe/dll",
+                fi.Length / 1048576.0,
+                managed ? "можно получить C#-код" : "исходника нет — вытащу строки");
+
+            Say("");
+            Say("Файл: " + jarPath, Color.MediumPurple);
+            if (managed)
+                Say(".NET-сборка: декомпилирую в C# (нужен ilspycmd).", Color.Gray);
+            else
+                Say("Нативный файл: исходный код в него не вшит. Вытащу строки и имена — по ним видно, что программа делает.", Color.Orange);
+        }
+
+        private static string FindIlspy()
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string[] candidates = new[]
+            {
+                Path.Combine(home, ".dotnet", "tools", "ilspycmd.exe"),
+                Path.Combine(home, ".dotnet", "tools", "ilspycmd"),
+                @"C:\Program Files\dotnet\tools\ilspycmd.exe"
+            };
+            foreach (var c in candidates) if (File.Exists(c)) return c;
+
+            string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var dir in path.Split(';'))
+            {
+                if (dir.Trim() == "") continue;
+                string c = Path.Combine(dir.Trim(), "ilspycmd.exe");
+                if (File.Exists(c)) return c;
+            }
+            return "";
+        }
+
+        private static string FindDotnet()
+        {
+            string[] candidates = new[]
+            {
+                @"C:\Program Files\dotnet\dotnet.exe",
+                @"C:\Program Files (x86)\dotnet\dotnet.exe"
+            };
+            foreach (var c in candidates) if (File.Exists(c)) return c;
+            return "dotnet";
+        }
+
+        private static ProcessStartInfo BuildIlspy(string input, string outDir)
+        {
+            // 1) ilspycmd, положенный рядом с программой в папку ilspy
+            string localDll = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "ilspy", "ilspycmd.dll");
+            if (File.Exists(localDll))
+                return new ProcessStartInfo(FindDotnet())
+                {
+                    Arguments = "\"" + localDll + "\" -o \"" + outDir + "\" \"" + input + "\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+            // 2) глобально установленный ilspycmd
+            string exe = FindIlspy();
+            if (exe != "")
+                return new ProcessStartInfo(exe)
+                {
+                    Arguments = "-o \"" + outDir + "\" \"" + input + "\"",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                };
+
+            return null;
+        }
+
+        private void DecompileDotNet()
+        {
+            string outDir = OutDir();
+            Directory.CreateDirectory(outDir);
+
+            string ilspy = FindIlspy();
+            bool managed = IsManaged(jarPath);
+            var ilspyPsi = managed ? BuildIlspy(jarPath, outDir) : null;
+            if (!managed)
+                Say("Это нативный exe: C#-кода в нём нет, только строки.", Color.Orange);
+
+            if (ilspyPsi != null)
+            {
+                Say("Декомпилирую .NET в: " + outDir, Color.MediumPurple);
+                try
+                {
+                    using (var p = Process.Start(ilspyPsi))
+                    {
+                        p.OutputDataReceived += (s, e) => { if (e.Data != null) BeginInvoke(new Action(() => Say(e.Data, Color.DimGray))); };
+                        p.ErrorDataReceived += (s, e) => { if (e.Data != null) BeginInvoke(new Action(() => Say(e.Data, Color.Orange))); };
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                        p.WaitForExit();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Say("ilspycmd не запустился: " + ex.Message, Color.OrangeRed);
+                }
+            }
+            else
+            {
+                Say("ilspycmd не найден — вытаскиваю строки вместо кода.", Color.Orange);
+            }
+
+            int strings = DumpStrings(outDir);
+            Say("Строк вытащено: " + strings + "  → strings.txt", Color.LightGreen);
+
+            javaFiles = Directory.GetFiles(outDir, "*.cs", SearchOption.AllDirectories)
+                                 .OrderBy(f => f).ToList();
+            FillList();
+            Say("Готово: файлов .cs — " + javaFiles.Count + ".", Color.LightGreen);
+
+            currentFile = "";
+            dirty = false;
+            shownIndex = -1;
+            suppressDirty = true;
+            codeBox.Text = "";
+            suppressDirty = false;
+            lblFile.Text = "  выбери файл слева — код появится здесь";
+        }
+
+        private int DumpStrings(string outDir) { return DumpStringsFrom(jarPath, outDir); }
+
+        internal static int DumpStringsFrom(string input, string outDir)
+        {
+            var text = new StringBuilder();
+            byte[] data = File.ReadAllBytes(input);
+
+            var ascii = new StringBuilder();
+            var wide = new StringBuilder();
+            int count = 0;
+
+            for (int i = 0; i + 1 < data.Length; i++)
+            {
+                byte b = data[i];
+                if (b >= 32 && b < 127) ascii.Append((char)b);
+                else
+                {
+                    if (Accept(ascii.ToString())) { text.AppendLine(ascii.ToString()); count++; }
+                    ascii.Clear();
+                }
+
+                char w = (char)(data[i] | (data[i + 1] << 8));
+                if (data[i + 1] == 0 && data[i] >= 32 && data[i] < 127) wide.Append(w);
+                else
+                {
+                    if (Accept(wide.ToString())) { text.AppendLine("[utf16] " + wide); count++; }
+                    wide.Clear();
+                }
+            }
+            if (Accept(ascii.ToString())) { text.AppendLine(ascii.ToString()); count++; }
+            if (Accept(wide.ToString())) { text.AppendLine("[utf16] " + wide); count++; }
+
+            try
+            {
+                File.WriteAllText(Path.Combine(outDir, "strings.txt"), text.ToString(), new UTF8Encoding(false));
+            }
+            catch { }
+            return count;
+        }
+
+        // отсеиваем куски машинного кода: только буквы/цифры/обычные разделители
+        private static bool Accept(string s)
+        {
+            if (s.Length < 6) return false;
+            int letters = 0;
+            foreach (char c in s)
+            {
+                bool ok = char.IsLetterOrDigit(c) || c == ' ' || c == '_' || c == '.' ||
+                          c == '-' || c == '/' || c == ':' || c == '\\' || c == '@' ||
+                          c == '$' || c == '+' || c == '%' || c == ',' || c == '!';
+                if (!ok) return false;
+                if (char.IsLetter(c)) letters++;
+            }
+            return letters >= 4;
+        }
+
+        private void Decompile()
+        {
+            if (jarPath == "") { Say("Сначала выбери файл", Color.OrangeRed); return; }
+
+            string ext = Path.GetExtension(jarPath).ToLowerInvariant();
+            if (ext != ".jar" && ext != ".zip")
+            {
+                DecompileDotNet();
+                return;
+            }
+
+            string cfr = EnsureCfr();
+            if (cfr == "") { Say("Декомпилятор не найден внутри программы.", Color.OrangeRed); return; }
+
+            string java = FindJava();
+            if (java == "") { Say("Java не найдена. Установи Java 17+ и повтори.", Color.OrangeRed); return; }
+
+            string outDir = OutDir();
+            Say("");
+            Say("Декомпилирую в: " + outDir, Color.MediumPurple);
+
+            Cursor = Cursors.WaitCursor;
+            btnDecompile.Enabled = false;
+            try
+            {
+                RunCfr(java, cfr, jarPath, outDir);
+
+                var nestedJars = ExtractNestedJars();
+                if (nestedJars.Count > 0)
+                {
+                    Say("Вложенных архивов: " + nestedJars.Count + " — разбираю каждый отдельно.", Color.Orange);
+                    foreach (var nj in nestedJars)
+                    {
+                        string baseName = Path.GetFileNameWithoutExtension(nj);
+                        if (baseName.EndsWith(".jar")) baseName = Path.GetFileNameWithoutExtension(baseName);
+                        string sub = Path.Combine(outDir, baseName);
+                        Say("  → " + Path.GetFileName(nj), Color.DimGray);
+                        RunCfr(java, cfr, nj, sub);
+                    }
+                }
+
+                javaFiles = Directory.Exists(outDir)
+                    ? Directory.GetFiles(outDir, "*.java", SearchOption.AllDirectories).OrderBy(f => f).ToList()
+                    : new List<string>();
+
+                FillList();
+                Say("Готово: файлов .java — " + javaFiles.Count + ". Кликай классы слева.", Color.LightGreen);
+
+                // пустая вкладка: ничего не открываем сами
+                currentFile = "";
+                dirty = false;
+                shownIndex = -1;
+                suppressDirty = true;
+                codeBox.Text = "";
+                suppressDirty = false;
+                lblFile.Text = "  выбери класс слева — код появится здесь";
+            }
+            catch (Exception ex)
+            {
+                Say("Ошибка: " + ex.Message, Color.OrangeRed);
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+                btnDecompile.Enabled = true;
+            }
+        }
+
+        private static string Relativize(string baseDir, string full)
+        {
+            string b = baseDir.TrimEnd('\\') + "\\";
+            if (full.StartsWith(b, StringComparison.OrdinalIgnoreCase))
+                return full.Substring(b.Length).Replace('\\', '/');
+            return full.Replace('\\', '/');
+        }
+
+        private void RunCfr(string java, string cfr, string input, string outDir)
+        {
+            var psi = new ProcessStartInfo(java)
+            {
+                Arguments = "-jar \"" + cfr + "\" \"" + input + "\" --outputdir \"" + outDir + "\" --silent true",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) BeginInvoke(new Action(() => Say(e.Data, Color.DimGray))); };
+                p.ErrorDataReceived += (s, e) =>
+                {
+                    if (e.Data != null && !e.Data.Contains("Exception"))
+                        BeginInvoke(new Action(() => Say(e.Data, Color.Orange)));
+                };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+            }
+        }
+
+        private void FillList()
+        {
+            string filter = txtFilter.Text.Trim().ToLowerInvariant();
+            ignoreSelection = true;
+            int keep = fileList.SelectedIndex;
+            fileList.BeginUpdate();
+            fileList.Items.Clear();
+            foreach (var f in javaFiles)
+            {
+                string rel = Relativize(OutDir(), f);
+                if (filter != "" && rel.ToLowerInvariant().IndexOf(filter) < 0) continue;
+                fileList.Items.Add(rel);
+            }
+            fileList.EndUpdate();
+            if (keep >= 0 && keep < fileList.Items.Count) fileList.SelectedIndex = keep;
+            ignoreSelection = false;
+            lblFile.Text = "  классов в списке: " + fileList.Items.Count;
+        }
+
+        private int shownIndex = -1;
+
+        private void ShowSelectedCode()
+        {
+            if (ignoreSelection || fileList.SelectedIndex < 0) return;
+
+            int index = fileList.SelectedIndex;
+            string rel = fileList.SelectedItem.ToString();
+            string full = Path.Combine(OutDir(), rel.Replace('/', Path.DirectorySeparatorChar));
+            if (!File.Exists(full)) return;
+
+            // этот же файл уже открыт — ничего не делаем
+            if (string.Equals(full, currentFile, StringComparison.OrdinalIgnoreCase))
+            {
+                shownIndex = index;
+                return;
+            }
+
+            if (dirty && currentFile != "")
+            {
+                var answer = MessageBox.Show("В текущем файле есть несохранённые правки. Сохранить?",
+                    "JarTool", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+
+                if (answer == DialogResult.Cancel)
+                {
+                    // возвращаем подсветку на тот класс, код которого сейчас в окне
+                    ignoreSelection = true;
+                    fileList.SelectedIndex = shownIndex;
+                    ignoreSelection = false;
+                    return;
+                }
+                if (answer == DialogResult.Yes) SaveCode();
+                else dirty = false;
+            }
+
+            string text;
+            try { text = File.ReadAllText(full, Encoding.UTF8); }
+            catch (Exception ex) { codeBox.Text = "не смог прочитать: " + ex.Message; return; }
+
+            bool tooBig = text.Length > 150000;
+            if (text.Length > 600000)
+                text = text.Substring(0, 600000) + "\n\n... файл слишком большой, показано начало";
+
+            suppressDirty = true;
+            codeBox.Text = text;
+            if (!tooBig) HighlightJava(text);          // большие файлы не подсвечиваем — иначе окно подвисает
+            suppressDirty = false;
+
+            currentFile = full;
+            dirty = false;
+            shownIndex = index;
+            lblFile.Text = "  " + rel + "   (" + text.Length + " символов) — можно править, Ctrl+S сохранит";
+        }
+
+        private bool suppressDirty = false;
+        private bool ignoreSelection = false;
+
+        private void SaveCode()
+        {
+            if (currentFile == "" || !File.Exists(currentFile))
+            {
+                Say("Нечего сохранять: открой класс слева.", Color.Orange);
+                return;
+            }
+            try
+            {
+                File.WriteAllText(currentFile, codeBox.Text, new UTF8Encoding(false));
+                dirty = false;
+                string rel = Relativize(OutDir(), currentFile);
+                HighlightJava(codeBox.Text);
+                lblFile.Text = "  " + rel + "  — сохранено (" + codeBox.Text.Length + " символов)";
+                Say("Сохранено: " + rel, Color.LightGreen);
+            }
+            catch (Exception ex)
+            {
+                Say("Не смог сохранить: " + ex.Message, Color.OrangeRed);
+            }
+        }
+
+        private static readonly string[] JavaKeywords = new[]
+        {
+            "public","private","protected","static","final","abstract","class","interface","enum",
+            "void","int","long","short","byte","char","boolean","float","double","var",
+            "new","return","if","else","for","while","do","switch","case","default","break","continue",
+            "try","catch","finally","throw","throws","extends","implements","import","package",
+            "this","super","null","true","false","instanceof","synchronized","volatile","transient"
+        };
+
+        private void HighlightJava(string text)
+        {
+            Color normal = Color.FromArgb(212, 212, 212);
+            Color keywordColor = Color.FromArgb(86, 156, 214);
+            Color stringColor = Color.FromArgb(206, 145, 120);
+            Color commentColor = Color.FromArgb(106, 153, 85);
+            Color numberColor = Color.FromArgb(181, 206, 168);
+
+            codeBox.SelectAll();
+            codeBox.SelectionColor = normal;
+            codeBox.Select(0, 0);
+
+            try
+            {
+                foreach (Match m in Regex.Matches(text, @"//[^\n]*|/\*.*?\*/", RegexOptions.Singleline))
+                {
+                    codeBox.Select(m.Index, m.Length);
+                    codeBox.SelectionColor = commentColor;
+                }
+                foreach (Match m in Regex.Matches(text, "\"([^\"\\\\]|\\\\.)*\""))
+                {
+                    codeBox.Select(m.Index, m.Length);
+                    codeBox.SelectionColor = stringColor;
+                }
+                foreach (Match m in Regex.Matches(text, @"\b\d+[lLfFdD]?\b"))
+                {
+                    codeBox.Select(m.Index, m.Length);
+                    codeBox.SelectionColor = numberColor;
+                }
+                foreach (Match m in Regex.Matches(text, @"\b(" + string.Join("|", JavaKeywords) + @")\b"))
+                {
+                    codeBox.Select(m.Index, m.Length);
+                    codeBox.SelectionColor = keywordColor;
+                }
+            }
+            catch { }
+
+            codeBox.Select(0, 0);
+        }
+
+        private void CopyCode()
+        {
+            if (codeBox.Text.Length == 0) { Say("Код ещё не показан.", Color.Orange); return; }
+            try
+            {
+                Clipboard.SetText(codeBox.Text);
+                Say("Код скопирован в буфер обмена.", Color.LightGreen);
+            }
+            catch (Exception ex) { Say("Не удалось скопировать: " + ex.Message, Color.OrangeRed); }
+        }
+
+        private void OpenOutput()
+        {
+            if (jarPath == "") return;
+            string outDir = OutDir();
+            if (Directory.Exists(outDir)) Process.Start("explorer.exe", "\"" + outDir + "\"");
+            else Say("Пока нечего открывать — сначала декомпилируй.", Color.Orange);
+        }
+
+        // ---------- проверка на подозрительное ----------
+
+        private static readonly string[] SevereTokens = new[]
+        {
+            "ProcessBuilder", "cmd.exe", "powershell", "reg add", "schtasks",
+            "URLClassLoader", "defineClass", "System.load", "/bin/sh",
+            "HKEY_CURRENT_USER", "AppData\\Roaming", "java/net/Socket"
+        };
+
+        private static readonly string[] MediumTokens = new[]
+        {
+            "java/net/URL", "FileOutputStream", "Base64", "setAccessible",
+            "javax/crypto", "sun/misc/Unsafe", "wget ", "curl ", "osascript", "vbs"
+        };
+
+        private static readonly string[] LightTokens = new[]
+        {
+            "java/lang/Runtime", "getRuntime", "windows/System32"
+        };
+
+        internal static void Analyze(string jarPath, bool collectNames,
+                                     out Dictionary<string, int> hits,
+                                     out Dictionary<string, List<string>> where,
+                                     out HashSet<string> urls,
+                                     out List<string> binaries,
+                                     out int classCount)
+        {
+            hits = new Dictionary<string, int>();
+            where = new Dictionary<string, List<string>>();
+            urls = new HashSet<string>();
+            binaries = new List<string>();
+            classCount = 0;
+
+            using (var zip = ZipFile.OpenRead(jarPath))
+            {
+                foreach (var e in zip.Entries)
+                {
+                    string n = e.FullName.ToLowerInvariant();
+                    if (n.EndsWith("/")) continue;
+
+                    if (n.EndsWith(".exe") || n.EndsWith(".dll") || n.EndsWith(".so") ||
+                        n.EndsWith(".dylib") || n.EndsWith(".bat") || n.EndsWith(".cmd") ||
+                        n.EndsWith(".ps1") || n.EndsWith(".vbs"))
+                        binaries.Add(e.FullName);
+
+                    bool interesting = n.EndsWith(".class") || n.EndsWith(".json") ||
+                                       n.EndsWith(".js") || n.EndsWith(".properties");
+                    if (!interesting) continue;
+                    if (n.EndsWith(".class")) classCount++;
+                    if (e.Length > 12 * 1024 * 1024) continue;
+
+                    byte[] buf;
+                    using (var s = e.Open())
+                    using (var ms = new MemoryStream()) { s.CopyTo(ms); buf = ms.ToArray(); }
+                    string text = Encoding.UTF8.GetString(buf);
+
+                    foreach (var tok in SevereTokens.Concat(MediumTokens).Concat(LightTokens))
+                    {
+                        if (text.IndexOf(tok, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        hits[tok] = hits.ContainsKey(tok) ? hits[tok] + 1 : 1;
+                        if (collectNames && SevereTokens.Contains(tok))
+                        {
+                            if (!where.ContainsKey(tok)) where[tok] = new List<string>();
+                            if (where[tok].Count < 5) where[tok].Add(e.FullName.Replace(".class", ""));
+                        }
+                    }
+
+                    foreach (Match m in Regex.Matches(text, @"https?://[a-zA-Z0-9\.\-/_%\?=&#~]{4,90}"))
+                        if (urls.Count < 40) urls.Add(m.Value);
+                }
+            }
+        }
+
+        internal static int RiskScore(Dictionary<string, int> hits, HashSet<string> urls, List<string> binaries)
+        {
+            int severe = hits.Keys.Count(k => SevereTokens.Contains(k));
+            int medium = hits.Keys.Count(k => MediumTokens.Contains(k));
+            int light = hits.Keys.Count(k => LightTokens.Contains(k));
+            int score = severe * 18 + medium * 5 + light * 1 + binaries.Count * 25 + (urls.Count > 0 ? 8 : 0);
+            return Math.Min(100, score);
+        }
+
+        private void ScanAndShow()
+        {
+            if (jarPath == "") { Say("Сначала выбери .jar", Color.OrangeRed); return; }
+
+            Say("");
+            Say("=== Проверка " + Path.GetFileName(jarPath) + " ===", Color.MediumPurple);
+
+            Dictionary<string, int> hits;
+            Dictionary<string, List<string>> where;
+            HashSet<string> urls;
+            List<string> binaries;
+            int classCount;
+
+            Analyze(jarPath, true, out hits, out where, out urls, out binaries, out classCount);
+            int score = RiskScore(hits, urls, binaries);
+
+            if (hits.Count == 0 && binaries.Count == 0)
+                Say("Подозрительных признаков не нашёл в " + classCount + " классах.", Color.LightGreen);
+            else
+            {
+                Say("Проверил " + classCount + " классов, что нашлось:", Color.White);
+                var ordered = hits.OrderBy(kv => SevereTokens.Contains(kv.Key) ? 0
+                                               : MediumTokens.Contains(kv.Key) ? 1 : 2)
+                                  .ThenByDescending(kv => kv.Value);
+                foreach (var kv in ordered)
+                {
+                    Color c = SevereTokens.Contains(kv.Key) ? Color.Red
+                            : MediumTokens.Contains(kv.Key) ? Color.Orange : Color.Gray;
+                    string mark = SevereTokens.Contains(kv.Key) ? "!!" : MediumTokens.Contains(kv.Key) ? " !" : "  ";
+                    Say(string.Format("{0} {1,-22} в {2} файл(ах)", mark, kv.Key, kv.Value), c);
+
+                    if (where.ContainsKey(kv.Key))
+                        foreach (var w in where[kv.Key]) Say("       └ " + w, Color.DimGray);
+                }
+            }
+
+            if (urls.Count > 0)
+            {
+                Say("");
+                Say("Ссылки внутри (" + urls.Count + "):", Color.Gray);
+                foreach (var u in urls.Take(15)) Say("  " + u, Color.DimGray);
+            }
+
+            if (binaries.Count > 0)
+            {
+                Say("");
+                Say("В АРХИВЕ ЛЕЖАТ ИСПОЛНЯЕМЫЕ ФАЙЛЫ:", Color.Red);
+                foreach (var b in binaries) Say("  " + b, Color.Red);
+            }
+
+            Say("");
+            string verdict = score == 0 ? "чисто" :
+                             score < 20 ? "нормально: только обычные библиотечные вызовы" :
+                             score < 50 ? "есть на что посмотреть — открой помеченные классы" :
+                                          "много опасных признаков — не запускай, пока не прочитаешь код";
+            Say("Оценка риска: " + score + "/100 — " + verdict,
+                score < 20 ? Color.LightGreen : score < 50 ? Color.Orange : Color.Red);
+        }
+
+        internal static int CliDecompile(string jar, string outDir)
+        {
+            string cfr = EnsureCfr();
+            string java = FindJava();
+            if (cfr == "") { Console.WriteLine("декомпилятор не найден"); return 1; }
+            if (java == "") { Console.WriteLine("java не найдена"); return 1; }
+
+            RunOnce(java, cfr, jar, outDir);
+            int nested = 0;
+            foreach (var nj in ExtractNestedJarsFrom(jar))
+            {
+                string baseName = Path.GetFileNameWithoutExtension(nj);
+                if (baseName.EndsWith(".jar")) baseName = Path.GetFileNameWithoutExtension(baseName);
+                Console.WriteLine("  вложенный: " + Path.GetFileName(nj));
+                RunOnce(java, cfr, nj, Path.Combine(outDir, baseName));
+                nested++;
+            }
+
+            int files = Directory.Exists(outDir)
+                ? Directory.GetFiles(outDir, "*.java", SearchOption.AllDirectories).Length : 0;
+            Console.WriteLine("вложенных jar: " + nested);
+            Console.WriteLine("файлов .java: " + files);
+            return 0;
+        }
+
+        private static void RunOnce(string java, string cfr, string input, string outDir)
+        {
+            var psi = new ProcessStartInfo(java)
+            {
+                Arguments = "-jar \"" + cfr + "\" \"" + input + "\" --outputdir \"" + outDir + "\" --silent true",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi)) { p.WaitForExit(); }
+        }
+
+        internal static int CliDecompileExe(string input, string outDir)
+        {
+            Directory.CreateDirectory(outDir);
+            var psi = IsManaged(input) ? BuildIlspy(input, outDir) : null;
+            if (psi != null)
+            {
+                using (var p = Process.Start(psi)) { p.WaitForExit(); }
+                int cs = Directory.GetFiles(outDir, "*.cs", SearchOption.AllDirectories).Length;
+                Console.WriteLine("файлов .cs: " + cs);
+            }
+            else
+            {
+                Console.WriteLine("нативный файл: C#-кода нет, только строки");
+            }
+            Console.WriteLine("строк: " + DumpStringsFrom(input, outDir));
+            return 0;
+        }
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            if (args.Length >= 1 && args[0] == "--selftest")
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+                string cfr = EnsureCfr();
+                Console.WriteLine("вшитый декомпилятор: " + (cfr == "" ? "НЕ НАЙДЕН" : cfr));
+                if (cfr != "") Console.WriteLine("размер: " + new FileInfo(cfr).Length + " байт");
+                Console.WriteLine("java: " + (FindJava() == "" ? "НЕ НАЙДЕНА" : FindJava()));
+                return cfr == "" ? 1 : 0;
+            }
+
+            if (args.Length >= 3 && args[0] == "--exe")
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+                return CliDecompileExe(args[1], args[2]);
+            }
+
+            if (args.Length >= 3 && args[0] == "--decompile")
+            {
+                Console.OutputEncoding = Encoding.UTF8;
+                return CliDecompile(args[1], args[2]);
+            }
+
+            if (args.Length >= 2 && args[0] == "--scan")
+            {
+                var s = new Scanner(args[1]);
+                s.Run();
+                return 0;
+            }
+
+            Application.EnableVisualStyles();
+            Application.Run(new MainForm());
+            return 0;
+        }
+    }
+
+    public class Scanner
+    {
+        private readonly string jarPath;
+
+        public Scanner(string path) { jarPath = path; }
+
+        public void Run()
+        {
+            Console.WriteLine("=== " + Path.GetFileName(jarPath) + " ===");
+
+            Dictionary<string, int> hits;
+            Dictionary<string, List<string>> where;
+            HashSet<string> urls;
+            List<string> bins;
+            int classes;
+
+            MainForm.Analyze(jarPath, true, out hits, out where, out urls, out bins, out classes);
+            int risk = MainForm.RiskScore(hits, urls, bins);
+
+            Console.WriteLine("классов: " + classes);
+            foreach (var kv in hits.OrderByDescending(x => x.Value))
+                Console.WriteLine("  " + kv.Key + " x" + kv.Value);
+            foreach (var u in urls.Take(10)) Console.WriteLine("  url: " + u);
+            foreach (var b in bins) Console.WriteLine("  ФАЙЛ: " + b);
+            Console.WriteLine("риск: " + risk + "/100");
+        }
+    }
+}
