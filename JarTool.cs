@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -11,18 +11,18 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 
 [assembly: AssemblyTitle("JarTool")]
-[assembly: AssemblyDescription("Декомпилятор Java .jar и .NET .exe")]
+[assembly: AssemblyDescription("Декомпилятор и сборщик Java .jar, разбор .NET .exe")]
 [assembly: AssemblyProduct("JarTool")]
 [assembly: AssemblyCompany("HORIZONSMALL")]
-[assembly: AssemblyVersion("1.4.0.0")]
-[assembly: AssemblyFileVersion("1.4.0.0")]
+[assembly: AssemblyVersion("1.5.0.0")]
+[assembly: AssemblyFileVersion("1.5.0.0")]
 
 namespace JarTool
 {
     public class MainForm : Form
     {
         private TextBox txtJar, txtFilter;
-        private Button btnPick, btnDecompile, btnScan, btnOpenOut, btnCopy, btnSave;
+        private Button btnPick, btnDecompile, btnScan, btnOpenOut, btnCopy, btnSave, btnBuild, btnContents;
         private RichTextBox log, codeBox;
         private ListBox fileList;
         private Label lblInfo, lblFile;
@@ -30,6 +30,9 @@ namespace JarTool
         private string currentFile = "";
         private bool dirty = false;
         private List<string> javaFiles = new List<string>();
+        private List<KeyValuePair<string, long>> archiveEntries = new List<KeyValuePair<string, long>>();
+        private bool archiveMode = false;
+        private string currentArchiveEntry = "";
 
         private static readonly string JavaExe = @"E:\Ilya-Agent\java\jdk-21\bin\java.exe";
         private static string cfrPath = "";
@@ -71,7 +74,7 @@ namespace JarTool
             return "";
         }
 
-        public static string FindJava()
+        private static string FindJava()
         {
             if (File.Exists(JavaExe)) return JavaExe;
             string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
@@ -84,9 +87,46 @@ namespace JarTool
             return "";
         }
 
+        /// <summary>javac рядом с найденной java (или в PATH).</summary>
+        private static string FindJavac()
+        {
+            string java = FindJava();
+            if (java != "")
+            {
+                string c = Path.Combine(Path.GetDirectoryName(java), "javac.exe");
+                if (File.Exists(c)) return c;
+            }
+            string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var dir in pathVar.Split(';'))
+            {
+                if (dir.Trim() == "") continue;
+                string c = Path.Combine(dir.Trim(), "javac.exe");
+                if (File.Exists(c)) return c;
+            }
+            return "";
+        }
+
+        private static string FindJarTool()
+        {
+            string java = FindJava();
+            if (java != "")
+            {
+                string c = Path.Combine(Path.GetDirectoryName(java), "jar.exe");
+                if (File.Exists(c)) return c;
+            }
+            string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var dir in pathVar.Split(';'))
+            {
+                if (dir.Trim() == "") continue;
+                string c = Path.Combine(dir.Trim(), "jar.exe");
+                if (File.Exists(c)) return c;
+            }
+            return "";
+        }
+
         public MainForm(string startJar = "")
         {
-            Text = "JarTool — декомпилятор, просмотр кода и проверка .jar";
+            Text = "JarTool — декомпилятор, сборка .jar и проверка кода";
             Width = 1250;
             Height = 800;
             StartPosition = FormStartPosition.CenterScreen;
@@ -94,10 +134,8 @@ namespace JarTool
             DragEnter += (s, e) =>
             {
                 var files = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (files != null && files.Length == 1 &&
-                    (files[0].ToLowerInvariant().EndsWith(".jar") ||
-                     files[0].ToLowerInvariant().EndsWith(".exe") ||
-                     files[0].ToLowerInvariant().EndsWith(".dll")))
+                // принимаем ЛЮБОЙ файл: .jar, .hmod, .zip, .txt, .exe — что угодно
+                if (files != null && files.Length == 1 && File.Exists(files[0]))
                     e.Effect = DragDropEffects.Copy;
             };
             DragDrop += (s, e) =>
@@ -167,6 +205,14 @@ namespace JarTool
             btnSave = MakeButton("Сохранить (Ctrl+S)", 762, 92, 170);
             btnSave.Click += (s, e) => SaveCode();
             pnl.Controls.Add(btnSave);
+
+            btnBuild = MakeButton("Собрать .jar", 942, 92, 140);
+            btnBuild.Click += (s, e) => BuildJar();
+            pnl.Controls.Add(btnBuild);
+
+            btnContents = MakeButton("Содержимое", 1092, 92, 130);
+            btnContents.Click += (s, e) => ShowArchiveContents();
+            pnl.Controls.Add(btnContents);
 
             Controls.Add(pnl);
 
@@ -267,7 +313,8 @@ namespace JarTool
             };
             codeBox.TextChanged += (s, e) =>
             {
-                if (currentFile == "" || suppressDirty) return;
+                if (suppressDirty) return;
+                if (currentFile == "" && currentArchiveEntry == "") return;
                 dirty = true;
                 if (!lblFile.Text.EndsWith(" *")) lblFile.Text += " *";
             };
@@ -284,6 +331,7 @@ namespace JarTool
 
             Say("Декомпилятор вшит внутрь этой программы — отдельный cfr.jar не нужен.", Color.Gray);
             Say("1) Выбери .jar   2) «Декомпилировать и показать код»   3) кликай классы слева.", Color.DimGray);
+            Say("Правь код прямо здесь (Ctrl+S) и жми «Собрать .jar» — соберёт обратно в рабочий архив.", Color.DimGray);
         }
 
         private Button MakeButton(string text, int x, int y, int w)
@@ -322,11 +370,16 @@ namespace JarTool
         {
             using (var d = new OpenFileDialog())
             {
-                d.Filter = "Java и .NET (*.jar;*.exe;*.dll)|*.jar;*.exe;*.dll|Java-архивы (*.jar)|*.jar|.NET-файлы (*.exe;*.dll)|*.exe;*.dll|Все файлы (*.*)|*.*";
-                d.Title = "Выбери файл для разбора";
+                d.Filter = "Всё, что можно открыть (*.jar;*.hmod;*.zip;*.exe;*.dll;*.txt)|*.jar;*.hmod;*.zip;*.exe;*.dll;*.txt" +
+                           "|Java-архивы (*.jar;*.hmod;*.zip)|*.jar;*.hmod;*.zip" +
+                           "|Текст и конфиги (*.txt;*.yml;*.json;*.properties;*.md)|*.txt;*.yml;*.yaml;*.json;*.properties;*.md;*.cfg;*.toml" +
+                           "|.NET-файлы (*.exe;*.dll)|*.exe;*.dll" +
+                           "|Все файлы (*.*)|*.*";
+                d.Title = "Выбери файл для разбора — подойдёт любой";
                 if (d.ShowDialog() != DialogResult.OK) return;
                 jarPath = d.FileName;
                 txtJar.Text = jarPath;
+                archiveMode = false;
                 DescribeJar();
             }
         }
@@ -352,11 +405,75 @@ namespace JarTool
             catch { return 0; }
         }
 
+        /// <summary>Это zip-архив (jar/hmod/zip)? Определяем по «магии» PK, а не по расширению.</summary>
+        public static bool IsZipFile(string path)
+        {
+            try
+            {
+                using (var f = File.OpenRead(path))
+                {
+                    int a = f.ReadByte(), b = f.ReadByte(), c = f.ReadByte(), d = f.ReadByte();
+                    return a == 0x50 && b == 0x4B && (c == 0x03 || c == 0x05 || c == 0x07);
+                }
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Похоже на текст: нет нулевых байтов и валидный UTF-8.</summary>
+        public static bool LooksLikeText(byte[] data)
+        {
+            int провер = Math.Min(data.Length, 8192);
+            for (int i = 0; i < провер; i++)
+                if (data[i] == 0) return false;
+            try
+            {
+                new UTF8Encoding(false, true).GetString(data, 0, провер);
+                return true;
+            }
+            catch
+            {
+                // не UTF-8 — попробуем cp1251, русские .txt часто в ней
+                try
+                {
+                    Encoding.GetEncoding(1251).GetString(data, 0, провер);
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
         private void DescribeJar()
         {
-            string ext = Path.GetExtension(jarPath).ToLowerInvariant();
-            if (ext != ".jar" && ext != ".zip")
+            // обычный текстовый файл — показываем прямо в окне кода
+            if (!IsZipFile(jarPath))
             {
+                if (IsManaged(jarPath)) { DescribeBinary(); return; }
+
+                byte[] всё;
+                try { всё = File.ReadAllBytes(jarPath); }
+                catch (Exception ex) { Say("Не смог прочитать: " + ex.Message, Color.OrangeRed); return; }
+
+                if (LooksLikeText(всё))
+                {
+                    lblInfo.Text = string.Format("текстовый файл  •  {0:0.0} КБ  •  {1} строк",
+                        всё.Length / 1024.0, CountLines(всё));
+                    Say("");
+                    Say("Файл: " + jarPath, Color.MediumPurple);
+                    Say("Текст открыт справа — можно править и сохранить (Ctrl+S).", Color.LightGreen);
+
+                    string t = DecodeText(всё);
+                    bool tooBig = t.Length > 150000;
+                    if (t.Length > 600000) t = t.Substring(0, 600000) + "\n\n... файл слишком большой, показано начало";
+                    suppressDirty = true;
+                    codeBox.Text = t;
+                    suppressDirty = false;
+                    currentFile = jarPath;
+                    currentArchiveEntry = "";
+                    dirty = false;
+                    lblFile.Text = "  " + Path.GetFileName(jarPath) + "   (" + t.Length + " символов)";
+                    return;
+                }
+
                 DescribeBinary();
                 return;
             }
@@ -364,8 +481,9 @@ namespace JarTool
             try
             {
                 var fi = new FileInfo(jarPath);
-                int classes = 0, assets = 0, nested = 0;
-                string kind = "обычный jar";
+                int classes = 0, assets = 0, nested = 0, всего = 0;
+                string kind = Path.GetExtension(jarPath).ToLowerInvariant() == ".hmod"
+                    ? "hMod-мод (старый формат)" : "обычный jar";
 
                 using (var zip = ZipFile.OpenRead(jarPath))
                 {
@@ -373,6 +491,7 @@ namespace JarTool
                     {
                         string n = e.FullName.ToLowerInvariant();
                         if (n.EndsWith("/")) continue;
+                        всего++;
 
                         if (n.EndsWith(".jar"))
                         {
@@ -394,23 +513,39 @@ namespace JarTool
                         if (n == "fabric.mod.json") kind = "Fabric-мод";
                         else if (n == "meta-inf/mods.toml" && kind == "обычный jar") kind = "Forge-мод";
                         else if ((n == "plugin.yml" || n == "paper-plugin.yml") && kind == "обычный jar") kind = "Bukkit/Paper плагин";
+                        else if (n == "mcmod.info" && kind == "обычный jar") kind = "hMod/Forge-мод";
                     }
                 }
 
-                lblInfo.Text = string.Format("{0}  •  {1:0.0} МБ  •  классов: {2}  •  ассетов: {3}{4}",
-                    kind, fi.Length / 1048576.0, classes, assets,
+                lblInfo.Text = string.Format("{0}  •  {1:0.0} МБ  •  файлов: {2}  •  классов: {3}  •  ассетов: {4}{5}",
+                    kind, fi.Length / 1048576.0, всего, classes, assets,
                     nested > 0 ? "  •  вложенных jar: " + nested : "");
 
                 Say("");
                 Say("Файл: " + jarPath, Color.MediumPurple);
-                Say("Тип: " + kind + " | классов: " + classes + " | ассетов: " + assets, Color.Gray);
+                Say("Тип: " + kind + " | файлов: " + всего + " | классов: " + classes + " | ассетов: " + assets, Color.Gray);
                 if (nested > 0)
                     Say("Это jar-обёртка: внутри ещё " + nested + " архив(ов), их тоже разберу.", Color.Orange);
+                Say("Кнопка «Содержимое» покажет все файлы внутри — включая .txt и .yml.", Color.DimGray);
             }
             catch (Exception ex)
             {
-                Say("Не смог прочитать jar: " + ex.Message, Color.OrangeRed);
+                Say("Не смог прочитать архив: " + ex.Message, Color.OrangeRed);
             }
+        }
+
+        private static int CountLines(byte[] data)
+        {
+            int n = 0;
+            foreach (var b in data) if (b == (byte)'\n') n++;
+            return n + 1;
+        }
+
+        /// <summary>UTF-8, а если не вышло — cp1251 (русские тексты часто в ней).</summary>
+        private static string DecodeText(byte[] data)
+        {
+            try { return new UTF8Encoding(false, true).GetString(data); }
+            catch { try { return Encoding.GetEncoding(1251).GetString(data); } catch { return Encoding.Default.GetString(data); } }
         }
 
         private List<string> ExtractNestedJars() { return ExtractNestedJarsFrom(jarPath); }
@@ -638,12 +773,13 @@ namespace JarTool
         {
             if (jarPath == "") { Say("Сначала выбери файл", Color.OrangeRed); return; }
 
-            string ext = Path.GetExtension(jarPath).ToLowerInvariant();
-            if (ext != ".jar" && ext != ".zip")
+            if (!IsZipFile(jarPath))
             {
                 DecompileDotNet();
                 return;
             }
+
+            archiveMode = false;
 
             string cfr = EnsureCfr();
             if (cfr == "") { Say("Декомпилятор не найден внутри программы.", Color.OrangeRed); return; }
@@ -742,6 +878,21 @@ namespace JarTool
             int keep = fileList.SelectedIndex;
             fileList.BeginUpdate();
             fileList.Items.Clear();
+
+            if (archiveMode)
+            {
+                foreach (var e in archiveEntries)
+                {
+                    if (filter != "" && e.Key.ToLowerInvariant().IndexOf(filter) < 0) continue;
+                    fileList.Items.Add(e.Key);
+                }
+                fileList.EndUpdate();
+                if (keep >= 0 && keep < fileList.Items.Count) fileList.SelectedIndex = keep;
+                ignoreSelection = false;
+                lblFile.Text = "  файлов внутри: " + fileList.Items.Count + " — кликни любой, покажу содержимое";
+                return;
+            }
+
             foreach (var f in javaFiles)
             {
                 string rel = Relativize(OutDir(), f);
@@ -754,6 +905,177 @@ namespace JarTool
             lblFile.Text = "  классов в списке: " + fileList.Items.Count;
         }
 
+        /// <summary>Показывает ВСЕ файлы внутри архива: .class, .txt, .yml, картинки — что есть.</summary>
+        private void ShowArchiveContents()
+        {
+            if (jarPath == "") { Say("Сначала выбери файл", Color.OrangeRed); return; }
+
+            if (!IsZipFile(jarPath))
+            {
+                Say("Это не архив — тут один файл. Он уже открыт справа.", Color.Orange);
+                return;
+            }
+
+            archiveEntries.Clear();
+            try
+            {
+                using (var zip = ZipFile.OpenRead(jarPath))
+                {
+                    foreach (var e in zip.Entries)
+                    {
+                        if (e.FullName.EndsWith("/")) continue;
+                        archiveEntries.Add(new KeyValuePair<string, long>(e.FullName, e.Length));
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Say("Не смог открыть архив: " + ex.Message, Color.OrangeRed);
+                return;
+            }
+
+            archiveEntries = archiveEntries.OrderBy(kv => kv.Key).ToList();
+            archiveMode = true;
+            currentFile = "";
+            FillList();
+
+            int текстов = archiveEntries.Count(kv =>
+                new[] { ".txt", ".yml", ".yaml", ".json", ".properties", ".md", ".cfg", ".toml", ".xml", ".html", ".csv", ".log" }
+                .Contains(Path.GetExtension(kv.Key).ToLowerInvariant()));
+
+            Say("");
+            Say("Содержимое «" + Path.GetFileName(jarPath) + "»: " + archiveEntries.Count + " файлов", Color.MediumPurple);
+            Say("  из них текстовых: " + текстов + " — их можно читать и править прямо здесь", Color.Gray);
+            Say("  фильтр сверху слева помогает найти нужный файл", Color.DimGray);
+        }
+
+        private void ShowArchiveEntry(string rel)
+        {
+            currentArchiveEntry = "";
+            byte[] data;
+            try
+            {
+                using (var zip = ZipFile.OpenRead(jarPath))
+                {
+                    var entry = zip.GetEntry(rel);
+                    if (entry == null) { Say("файл не найден внутри архива: " + rel, Color.Orange); return; }
+                    if (entry.Length > 20 * 1024 * 1024)
+                    {
+                        supplyEmpty("файл слишком большой: " + (entry.Length / 1048576.0).ToString("0.0") + " МБ");
+                        return;
+                    }
+                    using (var s = entry.Open())
+                    using (var ms = new MemoryStream()) { s.CopyTo(ms); data = ms.ToArray(); }
+                }
+            }
+            catch (Exception ex)
+            {
+                supplyEmpty("не смог прочитать: " + ex.Message);
+                return;
+            }
+
+            string ext = Path.GetExtension(rel).ToLowerInvariant();
+
+            if (ext == ".class")
+            {
+                supplyEmpty("это байткод .class — нажми «Декомпилировать и показать код», чтобы получить исходник");
+                return;
+            }
+            if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".bmp")
+            {
+                supplyEmpty("картинка " + (data.Length / 1024.0).ToString("0.0") + " КБ — открой в проводнике, чтобы посмотреть");
+                return;
+            }
+            if (ext == ".ogg" || ext == ".wav" || ext == ".mp3")
+            {
+                supplyEmpty("звук " + (data.Length / 1024.0).ToString("0.0") + " КБ — открой в проводнике, чтобы послушать");
+                return;
+            }
+
+            string текст;
+            if (LooksLikeText(data))
+            {
+                текст = DecodeText(data);
+            }
+            else
+            {
+                // бинарный — покажем hex-дамп начала, чтобы было видно, что внутри
+                var sb = new StringBuilder();
+                sb.AppendLine("двоичный файл, " + data.Length + " байт. Начало в hex:");
+                sb.AppendLine();
+                int предел = Math.Min(data.Length, 512);
+                for (int i = 0; i < предел; i += 16)
+                {
+                    sb.Append(i.ToString("X6")).Append("  ");
+                    for (int j = 0; j < 16 && i + j < предел; j++)
+                        sb.Append(data[i + j].ToString("X2")).Append(' ');
+                    sb.AppendLine();
+                }
+                текст = sb.ToString();
+            }
+
+            if (текст.Length > 600000)
+                текст = текст.Substring(0, 600000) + "\n\n... файл слишком большой, показано начало";
+
+            suppressDirty = true;
+            codeBox.Text = текст;
+            if (текст.Length < 150000) HighlightJava(текст);
+            suppressDirty = false;
+
+            currentFile = "";
+            dirty = false;
+            currentArchiveEntry = rel;
+            lblFile.Text = "  " + rel + "   (" + (data.Length / 1024.0).ToString("0.0") + " КБ) — можно править, Ctrl+S запишет в архив";
+        }
+
+        private void supplyEmpty(string msg)
+        {
+            suppressDirty = true;
+            codeBox.Text = msg;
+            suppressDirty = false;
+            currentFile = "";
+            currentArchiveEntry = "";
+            dirty = false;
+        }
+
+        /// <summary>Заменяет файл внутри zip: пересобирает архив во временный и подменяет.</summary>
+        private static void ReplaceZipEntry(string archivePath, string entryName, string newText)
+        {
+            byte[] новое = new UTF8Encoding(false).GetBytes(newText);
+            string temp = archivePath + ".tmp";
+            if (File.Exists(temp)) File.Delete(temp);
+
+            using (var src = ZipFile.OpenRead(archivePath))
+            using (var dstStream = new FileStream(temp, FileMode.Create, FileAccess.Write))
+            using (var dst = new ZipArchive(dstStream, ZipArchiveMode.Create))
+            {
+                bool заменено = false;
+                foreach (var e in src.Entries)
+                {
+                    if (e.FullName == entryName)
+                    {
+                        var ne = dst.CreateEntry(entryName, CompressionLevel.Optimal);
+                        using (var o = ne.Open()) o.Write(новое, 0, новое.Length);
+                        заменено = true;
+                    }
+                    else
+                    {
+                        var ne = dst.CreateEntry(e.FullName, CompressionLevel.Optimal);
+                        using (var i = e.Open())
+                        using (var o = ne.Open()) i.CopyTo(o);
+                    }
+                }
+                if (!заменено)
+                {
+                    var ne = dst.CreateEntry(entryName, CompressionLevel.Optimal);
+                    using (var o = ne.Open()) o.Write(новое, 0, новое.Length);
+                }
+            }
+
+            File.Copy(temp, archivePath, true);
+            File.Delete(temp);
+        }
+
         private int shownIndex = -1;
 
         private void ShowSelectedCode()
@@ -762,6 +1084,15 @@ namespace JarTool
 
             int index = fileList.SelectedIndex;
             string rel = fileList.SelectedItem.ToString();
+
+            // режим «содержимое архива» — читаем прямо из zip, без распаковки
+            if (archiveMode)
+            {
+                ShowArchiveEntry(rel);
+                shownIndex = index;
+                return;
+            }
+
             string full = Path.Combine(OutDir(), rel.Replace('/', Path.DirectorySeparatorChar));
             if (!File.Exists(full)) return;
 
@@ -803,6 +1134,7 @@ namespace JarTool
             suppressDirty = false;
 
             currentFile = full;
+            currentArchiveEntry = "";
             dirty = false;
             shownIndex = index;
             lblFile.Text = "  " + rel + "   (" + text.Length + " символов) — можно править, Ctrl+S сохранит";
@@ -813,6 +1145,23 @@ namespace JarTool
 
         private void SaveCode()
         {
+            // правка файла внутри архива: пишем обратно в zip
+            if (archiveMode && currentArchiveEntry != "")
+            {
+                try
+                {
+                    ReplaceZipEntry(jarPath, currentArchiveEntry, codeBox.Text);
+                    dirty = false;
+                    lblFile.Text = "  " + currentArchiveEntry + "  — записано в архив";
+                    Say("Сохранено в архив: " + currentArchiveEntry, Color.LightGreen);
+                }
+                catch (Exception ex)
+                {
+                    Say("Не смог записать в архив: " + ex.Message, Color.OrangeRed);
+                }
+                return;
+            }
+
             if (currentFile == "" || !File.Exists(currentFile))
             {
                 Say("Нечего сохранять: открой класс слева.", Color.Orange);
@@ -880,6 +1229,171 @@ namespace JarTool
             catch { }
 
             codeBox.Select(0, 0);
+        }
+
+        /// <summary>Собирает classpath: исходный jar + все .jar из папки libs рядом с исходниками.</summary>
+        private string СобратьClasspath(string srcDir, string classesDir)
+        {
+            var части = new List<string>();
+            if (jarPath != "" && File.Exists(jarPath) && jarPath.ToLowerInvariant().EndsWith(".jar"))
+                части.Add(jarPath);
+
+            string родитель = Path.GetDirectoryName(srcDir.TrimEnd('\\')) ?? "";
+            string свои = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "libs");
+            string[] места = new[]
+            {
+                Path.Combine(srcDir, "libs"),
+                Path.Combine(srcDir, "lib"),
+                Path.Combine(родитель, "libs"),
+                Path.Combine(родитель, "lib"),
+                свои
+            };
+            foreach (var место in места)
+            {
+                if (!Directory.Exists(место)) continue;
+                foreach (var j in Directory.GetFiles(место, "*.jar", SearchOption.TopDirectoryOnly))
+                    if (!части.Contains(j)) части.Add(j);
+            }
+            части.Add(classesDir);
+            return string.Join(";", части);
+        }
+
+        private void BuildJar()
+        {
+            string srcDir = currentFile != ""
+                ? Path.GetDirectoryName(currentFile)
+                : "";
+
+            // если ничего не открыто — спросим папку с исходниками
+            if (srcDir == "" || !Directory.Exists(srcDir))
+            {
+                using (var d = new FolderBrowserDialog())
+                {
+                    d.Description = "Папка с .java (например, декомпилированное/ИмяПлагина)";
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    srcDir = d.SelectedPath;
+                }
+            }
+
+            var java = Directory.GetFiles(srcDir, "*.java", SearchOption.AllDirectories);
+            if (java.Length == 0)
+            {
+                Say("В папке нет .java: " + srcDir, Color.OrangeRed);
+                return;
+            }
+
+            string javac = FindJavac();
+            if (javac == "")
+            {
+                Say("javac не найден — нужен JDK, а не JRE.", Color.OrangeRed);
+                return;
+            }
+
+            string classesDir = Path.Combine(Path.GetTempPath(), "JarTool_build",
+                                             Path.GetFileName(srcDir.TrimEnd('\\')));
+            try { if (Directory.Exists(classesDir)) Directory.Delete(classesDir, true); } catch { }
+            Directory.CreateDirectory(classesDir);
+
+            string cp = СобратьClasspath(srcDir, classesDir);
+
+            Say("");
+            Say("Собираю: " + java.Length + " файлов .java", Color.MediumPurple);
+
+            string argsFile = Path.Combine(Path.GetTempPath(), "JarTool_sources.txt");
+            var sb = new StringBuilder();
+            foreach (var f in java) sb.AppendLine("\"" + f.Replace('\\', '/') + "\"");
+            File.WriteAllText(argsFile, sb.ToString(), new UTF8Encoding(false));
+
+            var psi = new ProcessStartInfo(javac)
+            {
+                Arguments = "-J-Dfile.encoding=UTF-8 -J-Dsun.stdout.encoding=UTF-8 "
+                          + "-encoding UTF-8 -nowarn -d \"" + classesDir + "\" -cp \"" + cp + "\" @\"" + argsFile + "\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            var errors = new StringBuilder();
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) errors.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) errors.AppendLine(e.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+            }
+
+            string текст = errors.ToString();
+            int ошибок = Regex.Matches(текст, @":\s*error:").Count;
+
+            if (ошибок > 0)
+            {
+                Say("Компиляция не прошла, ошибок: " + ошибок, Color.Red);
+                int показано = 0;
+                foreach (var line in текст.Split('\n'))
+                {
+                    if (line.Contains("error:") && показано < 25)
+                    {
+                        Say("  " + line.Trim(), Color.OrangeRed);
+                        показано++;
+                    }
+                }
+                if (ошибок > 25) Say("  ... ещё " + (ошибок - 25) + " ошибок", Color.Gray);
+                Say("Классы всё равно могут быть собраны частично: " + classesDir, Color.Gray);
+                return;
+            }
+
+            // ресурсы (assets, plugin.yml, fabric.mod.json) кладём рядом с классами
+            int ресурсов = 0;
+            foreach (var f in Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories))
+            {
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                if (ext == ".java" || ext == ".class" || ext == ".jar") continue;
+                string rel = f.Substring(srcDir.Length).TrimStart('\\');
+                string dst = Path.Combine(classesDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                File.Copy(f, dst, true);
+                ресурсов++;
+            }
+
+            string jarExe = FindJarTool();
+            if (jarExe == "")
+            {
+                Say("jar.exe не найден (нужен JDK). Классы лежат в " + classesDir, Color.OrangeRed);
+                return;
+            }
+
+            string имя = Path.GetFileName(srcDir.TrimEnd('\\'));
+            string outJar = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),
+                                         "собранное", имя + ".jar");
+            Directory.CreateDirectory(Path.GetDirectoryName(outJar));
+            if (File.Exists(outJar)) File.Delete(outJar);
+
+            var psi2 = new ProcessStartInfo(jarExe)
+            {
+                Arguments = "cf \"" + outJar + "\" -C \"" + classesDir + "\" .",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi2))
+            {
+                p.WaitForExit();
+                if (p.ExitCode != 0)
+                {
+                    Say("jar не собрался: " + p.StandardError.ReadToEnd(), Color.Red);
+                    return;
+                }
+            }
+
+            long размер = new FileInfo(outJar).Length;
+            Say("Готово: " + outJar, Color.LightGreen);
+            Say("  классов: " + Directory.GetFiles(classesDir, "*.class", SearchOption.AllDirectories).Length
+                + "  •  ресурсов: " + ресурсов
+                + "  •  " + (размер / 1024.0).ToString("0.0") + " КБ", Color.Gray);
+            try { Process.Start("explorer.exe", "/select,\"" + outJar + "\""); } catch { }
         }
 
         private void CopyCode()
@@ -1098,12 +1612,199 @@ namespace JarTool
             return 0;
         }
 
+        /// <summary>В winexe консоли может не быть — установка кодировки падает, глушим.</summary>
+        private static void TryUtf8Console()
+        {
+            try { Console.OutputEncoding = new UTF8Encoding(false); } catch { }
+        }
+
+        internal static int CliContents(string path, string entry)
+        {
+            if (!File.Exists(path)) { Console.WriteLine("нет файла: " + path); return 1; }
+
+            if (!IsZipFile(path))
+            {
+                var data = File.ReadAllBytes(path);
+                Console.WriteLine("не архив, " + data.Length + " байт");
+                if (LooksLikeText(data))
+                {
+                    string t = DecodeText(data);
+                    Console.WriteLine(t.Length > 4000 ? t.Substring(0, 4000) : t);
+                    return 0;
+                }
+                Console.WriteLine("двоичный файл");
+                return 0;
+            }
+
+            using (var zip = ZipFile.OpenRead(path))
+            {
+                if (entry == "")
+                {
+                    foreach (var e in zip.Entries)
+                    {
+                        if (e.FullName.EndsWith("/")) continue;
+                        Console.WriteLine(e.FullName + "  (" + e.Length + " байт)");
+                    }
+                    return 0;
+                }
+
+                var ent = zip.GetEntry(entry);
+                if (ent == null) { Console.WriteLine("нет такого файла внутри: " + entry); return 1; }
+                byte[] buf;
+                using (var s = ent.Open())
+                using (var ms = new MemoryStream()) { s.CopyTo(ms); buf = ms.ToArray(); }
+
+                if (LooksLikeText(buf))
+                {
+                    string t = DecodeText(buf);
+                    Console.WriteLine(t.Length > 6000 ? t.Substring(0, 6000) : t);
+                }
+                else
+                {
+                    Console.WriteLine("двоичный, " + buf.Length + " байт");
+                }
+                return 0;
+            }
+        }
+
+        internal static int CliBuild(string srcDir, string outJar)
+        {
+            if (!Directory.Exists(srcDir))
+            {
+                Console.WriteLine("нет папки: " + srcDir);
+                return 1;
+            }
+            var java = Directory.GetFiles(srcDir, "*.java", SearchOption.AllDirectories);
+            if (java.Length == 0)
+            {
+                Console.WriteLine("в папке нет .java");
+                return 1;
+            }
+
+            string javac = FindJavac();
+            string jarExe = FindJarTool();
+            if (javac == "" || jarExe == "")
+            {
+                Console.WriteLine("нужен JDK (javac и jar)");
+                return 1;
+            }
+
+            string classesDir = Path.Combine(Path.GetTempPath(), "JarTool_build",
+                                             Path.GetFileName(srcDir.TrimEnd('\\')));
+            try { if (Directory.Exists(classesDir)) Directory.Delete(classesDir, true); } catch { }
+            Directory.CreateDirectory(classesDir);
+
+            string argsFile = Path.Combine(Path.GetTempPath(), "JarTool_sources.txt");
+            var sb = new StringBuilder();
+            foreach (var f in java) sb.AppendLine("\"" + f.Replace('\\', '/') + "\"");
+            File.WriteAllText(argsFile, sb.ToString(), new UTF8Encoding(false));
+
+            Console.WriteLine("файлов .java: " + java.Length);
+            string cliCp = Environment.GetEnvironmentVariable("JARTOOL_CLASSPATH") ?? "";
+            if (cliCp == "")
+            {
+                // jar-ы из папки libs рядом с исходниками
+                var jars = new List<string>();
+                string родитель = Path.GetDirectoryName(srcDir.TrimEnd('\\')) ?? "";
+                foreach (var место in new[]
+                {
+                    Path.Combine(srcDir, "libs"),
+                    Path.Combine(srcDir, "lib"),
+                    Path.Combine(родитель, "libs"),
+                    Path.Combine(родитель, "lib"),
+                    Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "libs")
+                })
+                    if (Directory.Exists(место)) jars.AddRange(Directory.GetFiles(место, "*.jar"));
+                if (jars.Count > 0) cliCp = string.Join(";", jars) + ";" + classesDir;
+                else cliCp = classesDir;
+            }
+
+            var psi = new ProcessStartInfo(javac)
+            {
+                Arguments = "-J-Dfile.encoding=UTF-8 -J-Dsun.stdout.encoding=UTF-8 "
+                          + "-encoding UTF-8 -nowarn -d \"" + classesDir + "\" -cp \"" + cliCp + "\" @\"" + argsFile + "\"",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            var errors = new StringBuilder();
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) errors.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) errors.AppendLine(e.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+            }
+            string вывод = errors.ToString();
+            int ошибок = Regex.Matches(вывод, @"error:").Count;
+            if (ошибок > 0 || !вывод.Trim().Equals(""))
+            {
+                Console.WriteLine("=== вывод javac ===");
+                foreach (var line in вывод.Split('\n')) { if (line.Trim() != "") Console.WriteLine("  " + line.Trim()); }
+            }
+            if (ошибок > 0)
+            {
+                Console.WriteLine("ошибок компиляции: " + ошибок);
+                int показано = 0;
+                foreach (var line in errors.ToString().Split('\n'))
+                {
+                    if (line.Contains("error:") && показано < 15)
+                    {
+                        Console.WriteLine("  " + line.Trim());
+                        показано++;
+                    }
+                }
+                return 1;
+            }
+
+            foreach (var f in Directory.GetFiles(srcDir, "*", SearchOption.AllDirectories))
+            {
+                string ext = Path.GetExtension(f).ToLowerInvariant();
+                if (ext == ".java" || ext == ".class" || ext == ".jar") continue;
+                string rel = f.Substring(srcDir.Length).TrimStart('\\');
+                string dst = Path.Combine(classesDir, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dst));
+                File.Copy(f, dst, true);
+            }
+
+            if (outJar == "")
+                outJar = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),
+                                      "собранное", Path.GetFileName(srcDir.TrimEnd('\\')) + ".jar");
+            Directory.CreateDirectory(Path.GetDirectoryName(outJar));
+            if (File.Exists(outJar)) File.Delete(outJar);
+
+            var psi2 = new ProcessStartInfo(jarExe)
+            {
+                Arguments = "cf \"" + outJar + "\" -C \"" + classesDir + "\" .",
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+            using (var p = Process.Start(psi2))
+            {
+                p.WaitForExit();
+                if (p.ExitCode != 0)
+                {
+                    Console.WriteLine("jar не собрался: " + p.StandardError.ReadToEnd());
+                    return 1;
+                }
+            }
+
+            Console.WriteLine("готово: " + outJar);
+            Console.WriteLine("классов: " + Directory.GetFiles(classesDir, "*.class", SearchOption.AllDirectories).Length);
+            Console.WriteLine("размер: " + new FileInfo(outJar).Length + " байт");
+            return 0;
+        }
+
         [STAThread]
         public static int Main(string[] args)
         {
             if (args.Length >= 1 && args[0] == "--selftest")
             {
-                Console.OutputEncoding = Encoding.UTF8;
+                TryUtf8Console();
                 string cfr = EnsureCfr();
                 Console.WriteLine("вшитый декомпилятор: " + (cfr == "" ? "НЕ НАЙДЕН" : cfr));
                 if (cfr != "") Console.WriteLine("размер: " + new FileInfo(cfr).Length + " байт");
@@ -1113,13 +1814,13 @@ namespace JarTool
 
             if (args.Length >= 3 && args[0] == "--exe")
             {
-                Console.OutputEncoding = Encoding.UTF8;
+                TryUtf8Console();
                 return CliDecompileExe(args[1], args[2]);
             }
 
             if (args.Length >= 3 && args[0] == "--decompile")
             {
-                Console.OutputEncoding = Encoding.UTF8;
+                TryUtf8Console();
                 return CliDecompile(args[1], args[2]);
             }
 
@@ -1128,6 +1829,18 @@ namespace JarTool
                 var s = new Scanner(args[1]);
                 s.Run();
                 return 0;
+            }
+
+            if (args.Length >= 2 && args[0] == "--build")
+            {
+                TryUtf8Console();
+                return CliBuild(args[1], args.Length >= 3 ? args[2] : "");
+            }
+
+            if (args.Length >= 2 && args[0] == "--contents")
+            {
+                TryUtf8Console();
+                return CliContents(args[1], args.Length >= 3 ? args[2] : "");
             }
 
             Application.EnableVisualStyles();
