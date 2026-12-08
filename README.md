@@ -35,7 +35,8 @@
 ## Сборка
 
 ```bash
-csc /nologo /codepage:65001 /target:winexe /win32icon:JarTool.ico /out:JarTool.exe ^
+csc /nologo /codepage:65001 /target:winexe ^
+    /win32icon:JarTool.ico /resource:JarTool.ico,JarTool.ico /out:JarTool.exe ^
     /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
     /r:System.IO.Compression.FileSystem.dll /r:System.IO.Compression.dll JarTool.cs
 ```
@@ -44,7 +45,9 @@ csc /nologo /codepage:65001 /target:winexe /win32icon:JarTool.ico /out:JarTool.e
 
 ## Иконка
 
-`make_icon.py` (Python + Pillow) рисует `JarTool.ico`: лиловая банка-архив с `</>` внутри, 7 размеров (16–256), чтобы не мылилась в панели задач. Вшивается в exe флагом `-win32icon`.
+`make_icon.py` (Python + Pillow) рисует `JarTool.ico`: лиловая банка-архив с `</>` внутри, 7 размеров (16–256).
+
+Иконка попадает в exe дважды, и это важно: `-win32icon` даёт значок файлу в проводнике, а `-resource` кладёт её внутрь сборки — из неё окно берёт `Form.Icon` для заголовка и панели задач. Без второго флага программа показывала бы стандартную иконку WinForms.
 
 ## Командная строка
 

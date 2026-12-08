@@ -124,8 +124,30 @@ namespace JarTool
             return "";
         }
 
+        /// <summary>Иконка окна: сначала вшитый ресурс, потом иконка самого exe.</summary>
+        public static Icon LoadAppIcon()
+        {
+            try
+            {
+                var asm = Assembly.GetExecutingAssembly();
+                string name = asm.GetManifestResourceNames().FirstOrDefault(n => n.EndsWith("JarTool.ico"));
+                if (name != null)
+                {
+                    using (var s = asm.GetManifestResourceStream(name))
+                        if (s != null) return new Icon(s, 32, 32);
+                }
+            }
+            catch { }
+
+            try { return Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
+            catch { return null; }
+        }
+
         public MainForm(string startJar = "")
         {
+            var иконка = LoadAppIcon();
+            if (иконка != null) Icon = иконка;
+            ShowIcon = true;
             Text = "JarTool — декомпилятор, сборка .jar и проверка кода";
             Width = 1250;
             Height = 800;
@@ -1987,6 +2009,9 @@ namespace JarTool
                 Console.WriteLine("вшитый декомпилятор: " + (cfr == "" ? "НЕ НАЙДЕН" : cfr));
                 if (cfr != "") Console.WriteLine("размер: " + new FileInfo(cfr).Length + " байт");
                 Console.WriteLine("java: " + (FindJava() == "" ? "НЕ НАЙДЕНА" : FindJava()));
+                var значок = LoadAppIcon();
+                Console.WriteLine("иконка окна: " + (значок == null ? "НЕ ЗАГРУЖЕНА" : значок.Width + "x" + значок.Height + " ok"));
+                Console.WriteLine("csc для сборки .exe: " + (FindCsc() == "" ? "не найден" : FindCsc()));
                 return cfr == "" ? 1 : 0;
             }
 
