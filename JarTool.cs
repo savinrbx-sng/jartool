@@ -14,15 +14,15 @@ using System.Windows.Forms;
 [assembly: AssemblyDescription("Декомпилятор и сборщик Java .jar, разбор .NET .exe")]
 [assembly: AssemblyProduct("JarTool")]
 [assembly: AssemblyCompany("HORIZONSMALL")]
-[assembly: AssemblyVersion("1.5.0.0")]
-[assembly: AssemblyFileVersion("1.5.0.0")]
+[assembly: AssemblyVersion("1.6.0.0")]
+[assembly: AssemblyFileVersion("1.6.0.0")]
 
 namespace JarTool
 {
     public class MainForm : Form
     {
         private TextBox txtJar, txtFilter;
-        private Button btnPick, btnDecompile, btnScan, btnOpenOut, btnCopy, btnSave, btnBuild, btnContents;
+        private Button btnPick, btnDecompile, btnScan, btnOpenOut, btnCopy, btnSave, btnBuild, btnContents, btnBuildExe;
         private RichTextBox log, codeBox;
         private ListBox fileList;
         private Label lblInfo, lblFile;
@@ -151,7 +151,7 @@ namespace JarTool
             ForeColor = Color.Gainsboro;
             Font = new Font("Segoe UI", 10f);
 
-            var pnl = new Panel { Dock = DockStyle.Top, Height = 132, Padding = new Padding(10) };
+            var pnl = new Panel { Dock = DockStyle.Top, Height = 176, Padding = new Padding(10) };
             pnl.BackColor = Color.FromArgb(34, 30, 44);
 
             pnl.Controls.Add(new Label
@@ -206,11 +206,15 @@ namespace JarTool
             btnSave.Click += (s, e) => SaveCode();
             pnl.Controls.Add(btnSave);
 
-            btnBuild = MakeButton("Собрать .jar", 942, 92, 140);
+            btnBuild = MakeButton("Собрать .jar", 12, 126, 200);
             btnBuild.Click += (s, e) => BuildJar();
             pnl.Controls.Add(btnBuild);
 
-            btnContents = MakeButton("Содержимое", 1092, 92, 130);
+            btnBuildExe = MakeButton("Собрать .exe", 222, 126, 200);
+            btnBuildExe.Click += (s, e) => BuildExe();
+            pnl.Controls.Add(btnBuildExe);
+
+            btnContents = MakeButton("Содержимое", 432, 126, 170);
             btnContents.Click += (s, e) => ShowArchiveContents();
             pnl.Controls.Add(btnContents);
 
@@ -1258,6 +1262,178 @@ namespace JarTool
             return string.Join(";", части);
         }
 
+        /// <summary>Путь в вид Windows: без прямых слэшей, иначе csc принимает их за опции.</summary>
+        private static string WinPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return path;
+            string p = path.Replace('/', '\\');
+            try { p = Path.GetFullPath(p); } catch { }
+            return p;
+        }
+
+        /// <summary>csc.exe из .NET Framework 4.x.</summary>
+        private static string FindCsc()
+        {
+            string[] пути =
+            {
+                @"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe",
+                @"C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
+            };
+            foreach (var p in пути) if (File.Exists(p)) return p;
+
+            string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
+            foreach (var dir in pathVar.Split(';'))
+            {
+                if (dir.Trim() == "") continue;
+                string c = Path.Combine(dir.Trim(), "csc.exe");
+                if (File.Exists(c)) return c;
+            }
+            return "";
+        }
+
+        private static void ДобавитьСсылки(List<string> ссылки, string код, string признак, params string[] сборки)
+        {
+            if (код.IndexOf(признак, StringComparison.Ordinal) < 0) return;
+            foreach (var с in сборки) if (!ссылки.Contains(с)) ссылки.Add(с);
+        }
+
+        /// <summary>Собирает .cs в .exe через csc. Возвращает 0 при успехе.</summary>
+        internal static int CompileCs(string srcFile, string outExe, out string log)
+        {
+            log = "";
+            srcFile = WinPath(srcFile);
+            outExe = WinPath(outExe);
+            if (!File.Exists(srcFile)) { log = "нет файла: " + srcFile; return 1; }
+
+            string csc = FindCsc();
+            if (csc == "") { log = "csc.exe не найден (нужен .NET Framework 4.x)"; return 1; }
+
+            string папка = Path.GetDirectoryName(srcFile);
+            string код = File.ReadAllText(srcFile);
+
+            // окно или консоль — по признакам WinForms
+            bool окно = код.Contains("System.Windows.Forms") || код.Contains("Application.Run");
+
+            if (outExe == "")
+            {
+                outExe = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),
+                                      "собранное", Path.GetFileNameWithoutExtension(srcFile) + ".exe");
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(outExe));
+
+            var ссылки = new List<string>();
+            ДобавитьСсылки(ссылки, код, "System.Windows.Forms", "System.Windows.Forms.dll");
+            ДобавитьСсылки(ссылки, код, "System.Drawing", "System.Drawing.dll");
+            ДобавитьСсылки(ссылки, код, "System.IO.Compression", "System.IO.Compression.dll", "System.IO.Compression.FileSystem.dll");
+            ДобавитьСсылки(ссылки, код, "System.Xml", "System.Xml.dll");
+            ДобавитьСсылки(ссылки, код, "System.Net.Http", "System.Net.Http.dll");
+            ДобавитьСсылки(ссылки, код, "System.Web", "System.Web.dll");
+            ДобавитьСсылки(ссылки, код, "System.Management", "System.Management.dll");
+            ДобавитьСсылки(ссылки, код, "System.ServiceProcess", "System.ServiceProcess.dll");
+
+            // иконка: icon.ico рядом, иначе единственный .ico в папке
+            string иконка = "";
+            try
+            {
+                string прямая = Path.Combine(папка, "icon.ico");
+                if (File.Exists(прямая)) иконка = прямая;
+                else
+                {
+                    var ико = Directory.GetFiles(папка, "*.ico");
+                    if (ико.Length == 1) иконка = ико[0];
+                }
+            }
+            catch { }
+
+            // все .cs из папки — чтобы собрались partial-классы и несколько файлов
+            var файлы = Directory.GetFiles(папка, "*.cs", SearchOption.TopDirectoryOnly).OrderBy(f => f).ToList();
+            if (!файлы.Contains(srcFile)) файлы.Insert(0, srcFile);
+
+            var аргументы = new StringBuilder();
+            аргументы.Append("-nologo -optimize+ -codepage:65001 ");
+            аргументы.Append(окно ? "-target:winexe " : "-target:exe ");
+            if (иконка != "") аргументы.Append("-win32icon:\"").Append(иконка).Append("\" ");
+            аргументы.Append("-out:\"").Append(outExe).Append("\" ");
+            foreach (var с in ссылки) аргументы.Append("-r:").Append(с).Append(' ');
+            foreach (var f in файлы) аргументы.Append('"').Append(f).Append("\" ");
+
+            var psi = new ProcessStartInfo(csc)
+            {
+                Arguments = аргументы.ToString(),
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            var вывод = new StringBuilder();
+            using (var p = Process.Start(psi))
+            {
+                p.OutputDataReceived += (s, e) => { if (e.Data != null) вывод.AppendLine(e.Data); };
+                p.ErrorDataReceived += (s, e) => { if (e.Data != null) вывод.AppendLine(e.Data); };
+                p.BeginOutputReadLine();
+                p.BeginErrorReadLine();
+                p.WaitForExit();
+                log = вывод.ToString();
+                if (p.ExitCode != 0 || !File.Exists(outExe)) return 1;
+            }
+            return 0;
+        }
+
+        private void BuildExe()
+        {
+            string src = (currentFile != "" && currentFile.ToLowerInvariant().EndsWith(".cs")) ? currentFile : "";
+
+            if (src == "")
+            {
+                using (var d = new OpenFileDialog())
+                {
+                    d.Filter = "Исходник C# (*.cs)|*.cs|Все файлы (*.*)|*.*";
+                    d.Title = "Выбери .cs — соберу из него .exe";
+                    if (d.ShowDialog() != DialogResult.OK) return;
+                    src = d.FileName;
+                }
+            }
+
+            Say("");
+            Say("Собираю .exe из " + Path.GetFileName(src), Color.MediumPurple);
+
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                string log;
+                int код = CompileCs(src, "", out log);
+
+                if (код != 0)
+                {
+                    int ошибок = Regex.Matches(log, @"error CS\d+").Count;
+                    Say("Не собралось" + (ошибок > 0 ? ", ошибок: " + ошибок : ""), Color.Red);
+                    int показано = 0;
+                    foreach (var line in log.Split('\n'))
+                    {
+                        if (line.Contains("error CS") && показано < 20)
+                        {
+                            Say("  " + line.Trim(), Color.OrangeRed);
+                            показано++;
+                        }
+                    }
+                    if (показано == 0 && log.Trim() != "") Say("  " + log.Trim().Split('\n')[0], Color.OrangeRed);
+                    return;
+                }
+
+                string outExe = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath),
+                                             "собранное", Path.GetFileNameWithoutExtension(src) + ".exe");
+                var fi = new FileInfo(outExe);
+                Say("Готово: " + outExe, Color.LightGreen);
+                Say("  " + (fi.Length / 1024.0).ToString("0.0") + " КБ", Color.Gray);
+                try { Process.Start("explorer.exe", "/select,\"" + outExe + "\""); } catch { }
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+        }
+
         private void BuildJar()
         {
             string srcDir = currentFile != ""
@@ -1669,6 +1845,8 @@ namespace JarTool
 
         internal static int CliBuild(string srcDir, string outJar)
         {
+            srcDir = WinPath(srcDir);
+            outJar = WinPath(outJar);
             if (!Directory.Exists(srcDir))
             {
                 Console.WriteLine("нет папки: " + srcDir);
@@ -1835,6 +2013,20 @@ namespace JarTool
             {
                 TryUtf8Console();
                 return CliBuild(args[1], args.Length >= 3 ? args[2] : "");
+            }
+
+            if (args.Length >= 2 && args[0] == "--build-exe")
+            {
+                TryUtf8Console();
+                string log;
+                int r = CompileCs(args[1], args.Length >= 3 ? args[2] : "", out log);
+                if (r != 0)
+                {
+                    Console.WriteLine(log.Trim());
+                    return 1;
+                }
+                Console.WriteLine("готово");
+                return 0;
             }
 
             if (args.Length >= 2 && args[0] == "--contents")
