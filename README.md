@@ -26,7 +26,7 @@
 ## Требования
 
 - Windows 7+ (используется .NET Framework 4.0 — он есть в системе по умолчанию)
-- **Java 17+** — для деко��пиляции `.jar`
+- **Java 17+** — для декомпиляции `.jar`
 - **.NET 8 Runtime** — для декомпиляции `.exe`/`.dll` через ILSpy
 - `cfr.jar` — положить рядом с `JarTool.exe` (скачать: [cfr-0.152.jar](https://repo1.maven.org/maven2/org/benf/cfr/0.152/cfr-0.152.jar))
 - папка `ilspy\` с распакованным пакетом [ilspycmd](https://www.nuget.org/packages/ilspycmd/9.1.0.7988) — необязательно, нужна только для `.exe`/`.dll`
@@ -34,11 +34,28 @@
 ## Сборка
 
 ```bash
-csc /nologo /codepage:65001 /target:winexe /out:JarTool.exe ^
+csc /nologo /codepage:65001 /target:winexe /win32icon:JarTool.ico /out:JarTool.exe ^
+    /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
     /r:System.IO.Compression.FileSystem.dll /r:System.IO.Compression.dll JarTool.cs
 ```
 
 `csc.exe` лежит в `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\` — ставить Visual Studio не нужно.
+
+## Иконка
+
+`make_icon.py` (Python + Pillow) рисует `JarTool.ico`: лиловая банка-архив с `</>` внутри, 7 размеров (16–256), чтобы не мылилась в панели задач. Вшивается в exe флагом `-win32icon`.
+
+## Командная строка
+
+| Команда | Что делает |
+|---|---|
+| `JarTool.exe` | графическое окно |
+| `--decompile <архив> <папка>` | распаковать и декомпилировать |
+| `--exe <файл> <папка>` | разобрать .NET/нативный файл |
+| `--scan <архив>` | проверка на подозрительное |
+| `--contents <архив> [файл]` | список файлов внутри или содержимое одного |
+| `--build <папка_с_java> [выход.jar]` | собрать jar из исходников |
+| `--selftest` | проверить, что декомпилятор и java на месте |
 
 ## Про оценку риска
 
