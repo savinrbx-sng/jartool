@@ -34,7 +34,6 @@ namespace JarTool
         private bool archiveMode = false;
         private string currentArchiveEntry = "";
 
-        private static readonly string JavaExe = @"E:\Ilya-Agent\java\jdk-21\bin\java.exe";
         private static string cfrPath = "";
 
         // ---- достаём декомпилятор, вшитый внутрь exe ----
@@ -69,21 +68,54 @@ namespace JarTool
             }
             catch { }
 
-            string external = @"E:\Ilya-Agent\tools\cfr.jar";
+            string external = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "cfr.jar");
             if (File.Exists(external)) { cfrPath = external; return external; }
             return "";
         }
 
         private static string FindJava()
         {
-            if (File.Exists(JavaExe)) return JavaExe;
+            // 1) JAVA_HOME — стандартное место установки JDK
+            string home = Environment.GetEnvironmentVariable("JAVA_HOME");
+            if (!string.IsNullOrEmpty(home))
+            {
+                string c = Path.Combine(home, "bin", "java.exe");
+                if (File.Exists(c)) return c;
+            }
+
+            // 2) javaw/java из PATH
             string pathVar = Environment.GetEnvironmentVariable("PATH") ?? "";
             foreach (var dir in pathVar.Split(';'))
             {
                 if (dir.Trim() == "") continue;
-                string candidate = Path.Combine(dir.Trim(), "java.exe");
-                if (File.Exists(candidate)) return candidate;
+                foreach (var имя in new[] { "java.exe", "javaw.exe" })
+                {
+                    string candidate = Path.Combine(dir.Trim(), имя);
+                    if (File.Exists(candidate)) return candidate;
+                }
             }
+
+            // 3) установленные JDK в стандартных папках — берём самый свежий
+            try
+            {
+                var корни = new List<string>();
+                foreach (var база in new[]
+                {
+                    @"C:\Program Files\Java",
+                    @"C:\Program Files\Eclipse Adoptium",
+                    @"C:\Program Files\Microsoft",
+                    @"C:\Program Files\Amazon Corretto"
+                })
+                    if (Directory.Exists(база)) корни.AddRange(Directory.GetDirectories(база));
+
+                foreach (var к in корни.OrderByDescending(d => d))
+                {
+                    string c = Path.Combine(к, "bin", "java.exe");
+                    if (File.Exists(c)) return c;
+                }
+            }
+            catch { }
+
             return "";
         }
 
@@ -624,6 +656,50 @@ namespace JarTool
                 Say(".NET-сборка: декомпилирую в C# (нужен ilspycmd).", Color.Gray);
             else
                 Say("Нативный файл: исходный код в него не вшит. Вытащу строки и имена — по ним видно, что программа делает.", Color.Orange);
+
+            string имя = Path.GetFileNameWithoutExtension(jarPath).ToLowerInvariant();
+            string ext = Path.GetExtension(jarPath).ToLowerInvariant();
+
+            if (имя == "java" || имя == "javaw" || имя == "javaws")
+            {
+                Say("Это лаунчер Java, а не программа: сам код лежит в jvm.dll и в .jar-файлах.", Color.Gray);
+                Say("  Например: java -jar cfr.jar <файл.jar> — так и работает декомпиляция.", Color.DimGray);
+            }
+
+            // объясняем прямо в окне, почему исходников нет и что делать
+            var подсказка = new StringBuilder();
+            подсказка.AppendLine("ИСХОДНОГО КОДА В ЭТОМ ФАЙЛЕ НЕТ");
+            подсказка.AppendLine();
+            подсказка.AppendLine("Файл: " + Path.GetFileName(jarPath));
+            подсказка.AppendLine("Размер: " + (fi.Length / 1048576.0).ToString("0.0") + " МБ");
+            подсказка.AppendLine();
+
+            if (ext == ".dll" || ext == ".so" || ext == ".dylib")
+            {
+                подсказка.AppendLine("Это нативная библиотека (машинный код), а не программа на Java или C#.");
+                подсказка.AppendLine("Внутри — готовые инструкции процессора, а не текст, который можно прочитать.");
+                подсказка.AppendLine("Исходники в такие файлы не попадают: компилятор их выбрасывает.");
+            }
+            else
+            {
+                подсказка.AppendLine("Это нативный exe: внутри машинный код, а не исходник.");
+            }
+
+            подсказка.AppendLine();
+            подсказка.AppendLine("Что можно сделать:");
+            подсказка.AppendLine("  • посмотреть строки — они уже вытащены в strings.txt слева;");
+            подсказка.AppendLine("  • открыть .jar и посмотреть настоящий код — вот там .java читаются;");
+            подсказка.AppendLine("  • дизассемблировать (IDA, Ghidra) — это уже уровень «читать ассемблер».");
+            подсказка.AppendLine();
+            подсказка.AppendLine("Справка: JarTool показывает код из .jar (Java) и из .NET-сборок (.exe/.dll на C#).");
+            подсказка.AppendLine("Нативные .dll вроде jvm.dll к ним не относятся.");
+
+            lblFile.Text = "  исходного кода нет — это машинный код, см. объяснение справа";
+            suppressDirty = true;
+            codeBox.Text = подсказка.ToString();
+            suppressDirty = false;
+            currentFile = "";
+            currentArchiveEntry = "";
         }
 
         private static string FindIlspy()
@@ -727,16 +803,41 @@ namespace JarTool
 
             javaFiles = Directory.GetFiles(outDir, "*.cs", SearchOption.AllDirectories)
                                  .OrderBy(f => f).ToList();
-            FillList();
-            Say("Готово: файлов .cs — " + javaFiles.Count + ".", Color.LightGreen);
 
-            currentFile = "";
-            dirty = false;
-            shownIndex = -1;
-            suppressDirty = true;
-            codeBox.Text = "";
-            suppressDirty = false;
-            lblFile.Text = "  выбери файл слева — код появится здесь";
+            // строки показываем сразу — иначе окно остаётся пустым и непонятно, что нашли
+            string файлСтрок = Path.Combine(outDir, "strings.txt");
+            if (File.Exists(файлСтрок) && !javaFiles.Contains(файлСтрок))
+                javaFiles.Insert(0, файлСтрок);
+
+            FillList();
+            Say("Готово: файлов .cs — " + (javaFiles.Count - (File.Exists(файлСтрок) ? 1 : 0)) + ".", Color.LightGreen);
+
+            if (File.Exists(файлСтрок))
+            {
+                string т;
+                try { т = File.ReadAllText(файлСтрок, Encoding.UTF8); }
+                catch { т = ""; }
+                if (т.Length > 400000) т = т.Substring(0, 400000) + "\n\n... показано начало";
+                suppressDirty = true;
+                codeBox.Text = т;
+                suppressDirty = false;
+                currentFile = файлСтрок;
+                currentArchiveEntry = "";
+                dirty = false;
+                shownIndex = 0;
+                lblFile.Text = "  strings.txt   (" + т.Length + " символов) — это строки из файла, не исходник";
+                if (fileList.Items.Count > 0) { ignoreSelection = true; fileList.SelectedIndex = 0; ignoreSelection = false; }
+            }
+            else
+            {
+                currentFile = "";
+                dirty = false;
+                shownIndex = -1;
+                suppressDirty = true;
+                codeBox.Text = "";
+                suppressDirty = false;
+                lblFile.Text = "  выбери файл слева — код появится здесь";
+            }
         }
 
         private int DumpStrings(string outDir) { return DumpStringsFrom(jarPath, outDir); }
@@ -931,6 +1032,38 @@ namespace JarTool
             lblFile.Text = "  классов в списке: " + fileList.Items.Count;
         }
 
+        /// <summary>Для нативного файла: вытащить строки и показать их прямо в окне.</summary>
+        private void ПоказатьСтрокиБинарника()
+        {
+            if (jarPath == "") { Say("Сначала выбери файл", Color.OrangeRed); return; }
+
+            string outDir = OutDir();
+            Directory.CreateDirectory(outDir);
+            int сколько = DumpStrings(outDir);
+            string файл = Path.Combine(outDir, "strings.txt");
+
+            if (!File.Exists(файл) || сколько == 0)
+            {
+                supplyEmpty("в этом файле не нашлось читаемых строк — скорее всего он сжат или зашифрован");
+                return;
+            }
+
+            string т;
+            try { т = File.ReadAllText(файл, Encoding.UTF8); }
+            catch (Exception ex) { supplyEmpty("не смог прочитать строки: " + ex.Message); return; }
+
+            if (т.Length > 400000) т = т.Substring(0, 400000) + "\n\n... показано начало";
+
+            suppressDirty = true;
+            codeBox.Text = т;
+            suppressDirty = false;
+            currentFile = файл;
+            currentArchiveEntry = "";
+            dirty = false;
+            lblFile.Text = "  strings.txt   (" + сколько + " строк) — это строки из файла, не исходник";
+            Say("Строк в файле: " + сколько + " — показал их справа, файл: " + файл, Color.LightGreen);
+        }
+
         /// <summary>Показывает ВСЕ файлы внутри архива: .class, .txt, .yml, картинки — что есть.</summary>
         private void ShowArchiveContents()
         {
@@ -938,7 +1071,13 @@ namespace JarTool
 
             if (!IsZipFile(jarPath))
             {
-                Say("Это не архив — тут один файл. Он уже открыт справа.", Color.Orange);
+                if (codeBox.Text.Trim().Length > 0)
+                {
+                    Say("Это не архив — один файл, он открыт справа.", Color.Orange);
+                    return;
+                }
+                // окно пустое: значит это бинарник — покажем строки
+                ПоказатьСтрокиБинарника();
                 return;
             }
 
